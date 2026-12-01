@@ -24,8 +24,26 @@ function load() {
   D.settings = Object.assign(d.settings, D.settings || {});
   D.settings.weights = Object.assign(d.settings.weights, D.settings.weights || {});
   D.rec ||= {}; D.days ||= {}; D.mocks ||= [];
+  ensurePlan();
 }
 function save() { try { localStorage.setItem(KEY, JSON.stringify(D)); } catch (e) { toast('保存できませんでした'); } }
+// 計画カレンダー：tasks は {id, lane, s:開始日, d:日数, t:表示名, n:メモ, g:グループ, done}
+function ensurePlan() {
+  const p = D.plan;
+  if (p && Array.isArray(p.tasks) && !p.unseeded) return;
+  // data/plan.js がまだ読めない（アップロード途中など）ときは空のまま待ち、次に読めたときに初期の予定を入れる
+  if (!window.PLAN_SEED) { if (!p) D.plan = { v: 1, seq: 0, tasks: [], unseeded: true }; return; }
+  const mine = p && p.unseeded ? p.tasks : [];
+  D.plan = { v: 1, seq: 0, tasks: [] };
+  for (const t of [...window.PLAN_SEED(), ...mine]) addTask(t, false);
+  save();
+}
+function addTask(t, doSave = true) {
+  const x = Object.assign({ d: 1, n: '', done: false }, t, { id: 't' + (++D.plan.seq) });
+  D.plan.tasks.push(x);
+  if (doSave) save();
+  return x;
+}
 load();
 
 /* ---------- 日付 ---------- */
@@ -33,6 +51,11 @@ const pad = n => String(n).padStart(2, '0');
 const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const today = () => ymd(new Date());
 const addDays = (s, n) => { const d = new Date(s + 'T00:00:00'); d.setDate(d.getDate() + n); return ymd(d); };
+const utc = s => Date.UTC(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10));
+const diffDays = (a, b) => Math.round((utc(b) - utc(a)) / 864e5);
+const mondayOf = s => addDays(s, -((new Date(s + 'T00:00:00').getDay() + 6) % 7));
+const nextMonday = s => mondayOf(s) === s ? s : addDays(mondayOf(s), 7);
+const md = s => `${+s.slice(5, 7)}/${+s.slice(8, 10)}`;
 function streak() {
   let n = 0, d = today();
   const goal = D.settings.daily;
@@ -107,19 +130,21 @@ function buildMission() {
 
 /* ---------- ルーター ---------- */
 const views = {};
-let session = null, timerId = null;
+let session = null, timerId = null, calTimer = null, calScroll = null;
 function setTitle(t, back) {
   $('#title').textContent = t;
   $('#backBtn').hidden = !back;
   $('#backBtn').onclick = back ? () => (typeof back === 'string' ? location.hash = back : back()) : null;
 }
 function route() {
-  clearInterval(timerId);
+  clearInterval(timerId); clearInterval(calTimer);
+  if (calScroll) { window.removeEventListener('scroll', calScroll); calScroll = null; }
   const h = location.hash.replace(/^#\/?/, '') || 'home';
   const [name, ...args] = h.split('/');
   document.body.classList.toggle('quizmode', name === 'quiz');
+  document.body.classList.toggle('calmode', name === 'cal');
   if (name !== 'quiz' && session && !session.finished) session = null;
-  const tab = { home: 'home', browse: 'browse', subject: 'browse', mock: 'mock', stats: 'stats', notes: 'notes', note: 'notes', settings: 'home', review: 'home' }[name];
+  const tab = { home: 'home', cal: 'cal', browse: 'home', subject: 'home', mock: 'mock', stats: 'stats', notes: 'notes', note: 'notes', settings: 'home', review: 'home' }[name];
   document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
   const s = streak(); $('#streakBadge').textContent = s ? `🔥 ${s}日` : '';
   (views[name] || views.home)(...args.map(decodeURIComponent));
@@ -157,6 +182,7 @@ views.home = () => {
         ${doneAll ? `<button class="btn sub" id="extra">追加で10問解く</button>` : `<button class="btn" id="start">ミッション開始</button>`}
       </div>
     </div>
+    ${todayTasksHtml()}
     <div class="stat3">
       <div class="card"><b>${streak()}</b><span>連続達成日</span></div>
       <div class="card"><b>${attempted}<small style="font-size:13px;color:var(--mute)">/${QS.length}</small></b><span>挑戦した問題</span></div>
@@ -177,6 +203,7 @@ views.home = () => {
     const pool = QS.filter(q => D.settings.levels.includes(q.l));
     startSession(weightedPick(pool, 10), { kind: 'practice', title: '追加学習' });
   });
+  bindTodayTasks(() => views.home());
 };
 
 /* ---------- 分野別 ---------- */
@@ -476,6 +503,255 @@ document.addEventListener('click', e => {
 });
 const noteBtn = sid => notesOf(sid).length ? `<button class="linkbtn" data-note="${sid}">📖 ${esc(SUBJ[sid].name)}の要点ノートを見る</button>` : '';
 
+/* ---------- 計画カレンダー ---------- */
+const LANES = [
+  { id: 'eng', name: '英語', color: '#2457d6', soft: '#e6edfc' },
+  { id: 'run', name: '運動', color: '#e0582f', soft: '#fdebe4' },
+  { id: 'gen', name: '一般教養', color: '#b86d0c', soft: '#fcf0dc' },
+  { id: 'stem', name: 'STEM', color: '#5b47d6', soft: '#ebe8fc' },
+  { id: 'doc', name: '医師', color: '#c2417a', soft: '#fbe6ef' },
+];
+const JAXA = { id: 'jaxa', name: '選抜日程', color: '#26337f', soft: '#e7e9f5' };
+const LANE = Object.fromEntries([...LANES, JAXA].map(l => [l.id, l]));
+const ROW = 32;                 // 1日の高さ(px)。styles.css の --row と合わせる
+const CAL_END = '2028-10-31';   // 合格発表（2028年秋頃）のあとまで表示
+const GROUPS = { 'run-half': 'ハーフマラソン練習', 'run-keep': '維持ラン', 'eng-talk': '英会話', 'eng-toeic': 'TOEIC対策', 'eng-exam': '英語試験対策', 'eng-iv': '面接英語' };
+const tEnd = t => addDays(t.s, (t.d || 1) - 1);
+const laneOrder = id => LANES.findIndex(l => l.id === id);
+const fmtRange = t => (t.d || 1) > 1 ? `${md(t.s)}〜${md(tEnd(t))}` : md(t.s);
+const wdName = s => '日月火水木金土'[new Date(s + 'T00:00:00').getDay()];
+const isBook = t => / §\d+$/.test(t.t);
+const groupName = t => isBook(t) ? t.t.replace(/ §\d+$/, '') : (GROUPS[t.g] || 'このまとまり');
+
+/* ボトムシート（予定の詳細・追加） */
+function openSheet(head, body) {
+  const bg = document.createElement('div');
+  bg.className = 'sheet-bg';
+  bg.innerHTML = `<div class="sheet" role="dialog"><div class="sheet-head"><b class="grow">${head}</b><button class="sheet-x" aria-label="閉じる">✕</button></div>${body}</div>`;
+  document.body.appendChild(bg);
+  document.body.style.overflow = 'hidden';
+  const close = () => { bg.remove(); document.body.style.overflow = ''; window.removeEventListener('hashchange', close); };
+  bg.onclick = e => { if (e.target === bg) close(); };
+  bg.querySelector('.sheet-x').onclick = close;
+  window.addEventListener('hashchange', close);
+  return { q: s => bg.querySelector(s), qa: s => bg.querySelectorAll(s), close };
+}
+const laneSeg = (cur, withJ) => `<div class="seg lseg">${[...LANES, ...(withJ ? [JAXA] : [])].map(l => `<button type="button" data-lane="${l.id}" class="${l.id === cur ? 'on' : ''}" style="--c:${l.color}">${esc(l.name)}</button>`).join('')}</div>`;
+function bindLaneSeg(sh, onPick) {
+  sh.qa('.lseg button').forEach(b => b.onclick = () => { sh.qa('.lseg button').forEach(x => x.classList.toggle('on', x === b)); onPick(b.dataset.lane); });
+}
+const readDays = el => Math.max(1, Math.min(366, parseInt(el.value, 10) || 1));
+const validDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s);
+
+function openTask(id, after) {
+  const t = D.plan.tasks.find(x => x.id === id); if (!t) return;
+  const l = LANE[t.lane], isJ = t.lane === 'jaxa';
+  const grp = t.g ? D.plan.tasks.filter(x => x.g === t.g) : [];
+  let lane = t.lane;
+  const sh = openSheet(`<span class="ldot" style="background:${l.color}"></span>${esc(l.name)} ・ ${fmtRange(t)}（${wdName(t.s)}）`, `
+    ${isJ ? '' : `<button class="btn ${t.done ? 'sub' : 'okbtn'}" id="tDone">${t.done ? '未完了に戻す' : '✓ 完了にする'}</button>`}
+    <div class="card form" style="margin-top:12px">
+      <label>タイトル<input id="fT" value="${esc(t.t)}" maxlength="40"></label>
+      <div class="grid2"><label>日付<input type="date" id="fS" value="${t.s}"></label><label>日数<input type="number" id="fD" min="1" max="366" value="${t.d || 1}" inputmode="numeric"></label></div>
+      <label>メモ<textarea id="fN" rows="4">${esc(t.n || '')}</textarea></label>
+      ${isJ ? '' : `<label>レーン</label>${laneSeg(t.lane)}`}
+    </div>
+    <button class="btn sub" id="tSave">変更を保存</button>
+    ${grp.length > 1 && isBook(t) ? `<button class="btn ghost" id="gShift">「${esc(groupName(t))}」の未完了を1週間うしろへ（${grp.filter(x => !x.done).length}件）</button>` : ''}
+    <button class="btn danger" id="tDel">この予定を削除</button>
+    ${grp.length > 1 ? `<button class="btn ghost red" id="gDel">「${esc(groupName(t))}」をまとめて削除（${grp.length}件）</button>` : ''}`);
+  bindLaneSeg(sh, v => lane = v);
+  const finish = () => { save(); sh.close(); after && after(); };
+  sh.q('#tDone') && (sh.q('#tDone').onclick = () => { t.done = !t.done; finish(); });
+  sh.q('#tSave').onclick = () => {
+    const title = sh.q('#fT').value.trim(), s = sh.q('#fS').value;
+    if (!title) return toast('タイトルを入れてください');
+    if (!validDate(s)) return toast('日付を入れてください');
+    Object.assign(t, { t: title, s, d: readDays(sh.q('#fD')), n: sh.q('#fN').value, lane });
+    finish(); toast('保存しました');
+  };
+  sh.q('#tDel').onclick = () => { if (!confirm(`「${t.t}」を削除しますか？`)) return; D.plan.tasks = D.plan.tasks.filter(x => x !== t); finish(); };
+  sh.q('#gShift') && (sh.q('#gShift').onclick = () => { grp.filter(x => !x.done).forEach(x => x.s = addDays(x.s, 7)); finish(); toast('1週間うしろにずらしました'); });
+  sh.q('#gDel') && (sh.q('#gDel').onclick = () => {
+    if (!confirm(`「${groupName(t)}」の予定 ${grp.length} 件をまとめて削除しますか？`)) return;
+    D.plan.tasks = D.plan.tasks.filter(x => x.g !== t.g); finish();
+  });
+}
+
+function openAdd(pre = {}, after) {
+  let mode = 'task', lane = pre.lane || 'eng', laneSet = !!pre.lane, per = 2;
+  const sh = openSheet('予定を追加', `
+    <div class="seg" id="amode"><button type="button" data-m="task">1つの予定</button><button type="button" data-m="book">教材を割り振る</button></div>
+    <div class="card form" style="margin-top:12px" id="aform"></div>
+    <button class="btn" id="aGo"></button>`);
+  const bookTasks = () => window.PLAN_BOOK({
+    lane, name: sh.q('#bN').value.trim(), count: Math.max(1, Math.min(300, parseInt(sh.q('#bC').value, 10) || 1)),
+    start: sh.q('#bS').value, per, g: 'book-' + Date.now().toString(36), note: `${sh.q('#bN').value.trim()}。この期間内に1セクション`,
+  });
+  const preview = () => {
+    if (!validDate(sh.q('#bS').value) || !sh.q('#bN').value.trim()) { sh.q('#bPrev').textContent = ''; return; }
+    const ts = bookTasks(), last = ts[ts.length - 1];
+    sh.q('#bPrev').innerHTML = `全${ts.length}セクション ・ ${Math.ceil(ts.length / per)}週間 ・ <b>${tEnd(last).replace(/-/g, '/')}</b> に終了`;
+  };
+  const render = () => {
+    sh.qa('#amode button').forEach(b => b.classList.toggle('on', b.dataset.m === mode));
+    if (mode === 'book' && (lane === 'jaxa' || !laneSet)) lane = 'stem';
+    sh.q('#aform').innerHTML = mode === 'task' ? `
+      <label>レーン</label>${laneSeg(lane, true)}
+      <label style="margin-top:12px">タイトル<input id="fT" maxlength="40" placeholder="例：TOEIC受験"></label>
+      <div class="grid2"><label>日付<input type="date" id="fS" value="${pre.s || today()}"></label><label>日数<input type="number" id="fD" min="1" max="366" value="1" inputmode="numeric"></label></div>
+      <label>メモ<textarea id="fN" rows="3"></textarea></label>` : `
+      <div class="muted" style="margin-bottom:10px">セクション数と週あたりの回数を入れると、1週間を等分してセクションを並べます（週2なら月〜水・木〜日）。</div>
+      <label>教材名<input id="bN" maxlength="20" value="自然科学" placeholder="例：自然科学"></label>
+      <label>レーン</label>${laneSeg(lane)}
+      <div class="grid2" style="margin-top:12px"><label>セクション数<input type="number" id="bC" min="1" max="300" value="20" inputmode="numeric"></label><label>開始日（月曜始まり推奨）<input type="date" id="bS" value="${nextMonday(pre.s || addDays(today(), 1))}"></label></div>
+      <label>週あたり</label><div class="seg" id="bP">${[1, 2, 3, 4, 5, 7].map(p => `<button type="button" data-p="${p}" class="${p === per ? 'on' : ''}">${p}回</button>`).join('')}</div>
+      <div class="bprev" id="bPrev"></div>`;
+    sh.q('#aGo').textContent = mode === 'task' ? '追加する' : 'カレンダーに割り振る';
+    bindLaneSeg(sh, v => { lane = v; laneSet = true; });
+    if (mode === 'book') {
+      sh.qa('#bP button').forEach(b => b.onclick = () => { per = +b.dataset.p; sh.qa('#bP button').forEach(x => x.classList.toggle('on', x === b)); preview(); });
+      ['#bN', '#bC', '#bS'].forEach(s => sh.q(s).oninput = preview);
+      preview();
+    }
+  };
+  sh.qa('#amode button').forEach(b => b.onclick = () => { mode = b.dataset.m; render(); });
+  sh.q('#aGo').onclick = () => {
+    if (mode === 'task') {
+      const title = sh.q('#fT').value.trim(), s = sh.q('#fS').value;
+      if (!title) return toast('タイトルを入れてください');
+      if (!validDate(s)) return toast('日付を入れてください');
+      addTask({ lane, s, d: readDays(sh.q('#fD')), t: title, n: sh.q('#fN').value });
+      toast('追加しました');
+    } else {
+      if (!sh.q('#bN').value.trim()) return toast('教材名を入れてください');
+      if (!validDate(sh.q('#bS').value)) return toast('開始日を入れてください');
+      const ts = bookTasks();
+      ts.forEach(x => addTask(x, false)); save();
+      toast(`${ts.length}セクションを割り振りました`);
+    }
+    sh.close(); after && after();
+  };
+  render();
+}
+
+/* カレンダーのタスク（レーンごと。重なる予定は横に並べる）と選抜日程の横帯 */
+function calTasksHtml(start, t0) {
+  let html = '';
+  LANES.forEach((l, li) => {
+    const xs = D.plan.tasks.filter(t => t.lane === l.id)
+      .map(t => { const a = diffDays(start, t.s); return { t, a, b: a + (t.d || 1) }; })
+      .sort((x, y) => x.a - y.a || y.b - x.b);
+    let cl = [], cEnd = -Infinity;
+    const flush = () => {
+      const cols = [];
+      for (const x of cl) { let c = cols.findIndex(e => e <= x.a); if (c < 0) { c = cols.length; cols.push(0); } cols[c] = x.b; x.col = c; }
+      cl.forEach(x => x.nc = cols.length); cl = [];
+    };
+    for (const x of xs) { if (cl.length && x.a >= cEnd) { flush(); cEnd = -Infinity; } cl.push(x); cEnd = Math.max(cEnd, x.b); }
+    flush();
+    for (const x of xs) {
+      const t = x.t, w = 100 / LANES.length / x.nc, left = li * 100 / LANES.length + x.col * w;
+      const late = !t.done && tEnd(t) < t0;
+      html += `<button class="ct${t.d > 1 ? ' tall' : ''}${t.done ? ' done' : ''}${late ? ' late' : ''}" data-id="${t.id}" style="top:${x.a * ROW + 2}px;height:${(x.b - x.a) * ROW - 4}px;left:calc(${left}% + 2px);width:calc(${w}% - 4px);--c:${l.color};--cs:${l.soft}"><span>${t.done ? '✓' : ''}${esc(t.t)}</span></button>`;
+    }
+  });
+  for (const t of D.plan.tasks.filter(t => t.lane === 'jaxa')) {
+    const a = diffDays(start, t.s), d = t.d || 1;
+    html += `<div class="jband" style="top:${a * ROW}px;height:${d * ROW}px"></div><div class="jline" style="top:${a * ROW}px"></div>`
+      + `<button class="jpill" data-id="${t.id}" style="top:${a * ROW - 9}px">${esc(t.t)}</button>`;
+  }
+  return html;
+}
+
+function renderCal(opt = {}) {
+  setTitle('カレンダー');
+  clearInterval(calTimer);
+  if (calScroll) { window.removeEventListener('scroll', calScroll); calScroll = null; }
+  const t0 = today(), tasks = D.plan.tasks;
+  const start = mondayOf(tasks.reduce((m, t) => t.s < m ? t.s : m, t0));
+  const end = tasks.reduce((m, t) => { const e = tEnd(t); return e > m ? e : m; }, CAL_END);
+  const N = diffDays(start, end) + 1;
+  let gut = '', months = '';
+  const dt = new Date(start + 'T00:00:00');
+  for (let i = 0; i < N; i++, dt.setDate(dt.getDate() + 1)) {
+    const wd = dt.getDay(), day = dt.getDate();
+    gut += `<div class="cg${wd === 0 ? ' sun' : wd === 6 ? ' sat' : ''}${ymd(dt) === t0 ? ' now' : ''}" style="top:${i * ROW}px">${day === 1 ? `<b>${dt.getMonth() + 1}/1</b>` : day}<i>${'日月火水木金土'[wd]}</i></div>`;
+    if (day === 1) months += `<div class="cmon" style="top:${i * ROW}px"></div>`;
+  }
+  $('#view').innerHTML = `
+    <div class="cal">
+      <div class="calhead" id="calhead"><div class="ch-m" id="calMonth"></div>${LANES.map(l => `<div class="ch-l" style="--c:${l.color}">${esc(l.name)}</div>`).join('')}</div>
+      <div class="calbody" id="calbody" style="height:${N * ROW}px">
+        <div class="cgut">${gut}</div>
+        <div class="clanes" id="clanes">
+          ${LANES.map((l, i) => `<div class="clane" style="left:${i * 100 / LANES.length}%"></div>`).join('')}
+          <div class="ctoday" style="top:${diffDays(start, t0) * ROW}px"></div>
+          ${calTasksHtml(start, t0)}
+        </div>
+        ${months}
+        <div class="cnow" id="cnow"></div>
+      </div>
+    </div>
+    <div class="fabs"><button class="fab-now" id="toNow">今日</button><button class="fab-add" id="addBtn" aria-label="予定を追加">＋</button></div>`;
+  const head = $('#calhead');
+  head.style.top = $('.topbar').offsetHeight + 'px';
+  // 現在時刻の線（1分ごとに更新）
+  const nowTop = () => { const n = new Date(); return (diffDays(start, today()) + (n.getHours() * 60 + n.getMinutes()) / 1440) * ROW; };
+  const placeNow = () => { const el = $('#cnow'); if (el) el.style.top = nowTop() + 'px'; };
+  placeNow(); calTimer = setInterval(placeNow, 60000);
+  // 見出しの左上に、いま見ている年月を出す
+  const setMonth = () => {
+    const body = $('#calbody'); if (!body) return;
+    const i = Math.min(N - 1, Math.max(0, Math.floor((head.getBoundingClientRect().bottom - body.getBoundingClientRect().top) / ROW)));
+    const s = addDays(start, i);
+    $('#calMonth').innerHTML = `<small>${s.slice(0, 4)}</small>${+s.slice(5, 7)}月`;
+  };
+  let ticking = false;
+  calScroll = () => { if (!ticking) { ticking = true; requestAnimationFrame(() => { ticking = false; setMonth(); }); } };
+  window.addEventListener('scroll', calScroll, { passive: true });
+  const toNow = smooth => {
+    const y = $('#calbody').getBoundingClientRect().top + window.scrollY + nowTop() - $('.topbar').offsetHeight - head.offsetHeight - ROW * 3;
+    window.scrollTo({ top: Math.max(0, y), behavior: smooth ? 'smooth' : 'auto' });
+  };
+  const rerender = () => renderCal({ y: window.scrollY });
+  $('#toNow').onclick = () => toNow(true);
+  $('#addBtn').onclick = () => openAdd({}, rerender);
+  $('#clanes').onclick = e => {
+    const b = e.target.closest('[data-id]');
+    if (b) return openTask(b.dataset.id, rerender);
+    const r = $('#clanes').getBoundingClientRect();
+    const li = Math.floor((e.clientX - r.left) / r.width * LANES.length), di = Math.floor((e.clientY - r.top) / ROW);
+    if (li < 0 || li >= LANES.length || di < 0 || di >= N) return;
+    openAdd({ lane: LANES[li].id, s: addDays(start, di) }, rerender);
+  };
+  if (opt.y != null) { window.scrollTo(0, opt.y); setMonth(); }
+  else setTimeout(() => { toNow(false); setMonth(); }, 0);
+}
+views.cal = () => renderCal();
+
+/* ホームの「今日のタスク」 */
+function todayTasksHtml() {
+  const t0 = today();
+  const ts = D.plan.tasks.filter(t => t.lane !== 'jaxa' && t.s <= t0 && tEnd(t) >= t0).sort((a, b) => laneOrder(a.lane) - laneOrder(b.lane));
+  const nj = D.plan.tasks.filter(t => t.lane === 'jaxa' && tEnd(t) >= t0).sort((a, b) => a.s.localeCompare(b.s))[0];
+  const left = ts.filter(t => !t.done).length;
+  return `<h2>今日のタスク${ts.length ? `（残り${left}件）` : ''}</h2><div class="card tlist">
+    ${nj ? `<div class="jnext" data-open="${nj.id}"><span>選抜日程</span> <b>${esc(nj.t)}</b>${nj.s <= t0 ? 'の期間中' : `<span class="nw">まで あと <b class="num">${diffDays(t0, nj.s)}</b> 日</span>`}</div>` : ''}
+    ${ts.length ? ts.map(t => {
+      const l = LANE[t.lane];
+      return `<div class="tr${t.done ? ' done' : ''}" style="--c:${l.color}"><button class="tck${t.done ? ' on' : ''}" data-ck="${t.id}" aria-label="${t.done ? '未完了に戻す' : '完了にする'}">✓</button><div class="tt" data-open="${t.id}"><span>${esc(l.name)}${t.d > 1 ? ` ・ ${fmtRange(t)}` : ''}</span><b>${esc(t.t)}</b></div></div>`;
+    }).join('') : '<div class="muted" style="padding:6px 0">今日の予定はありません</div>'}
+    <button class="linkbtn" onclick="location.hash='#/cal'">📅 カレンダーを開く</button></div>`;
+}
+function bindTodayTasks(after) {
+  document.querySelectorAll('[data-ck]').forEach(b => b.onclick = () => {
+    const t = D.plan.tasks.find(x => x.id === b.dataset.ck); if (!t) return;
+    t.done = !t.done; save(); after();
+  });
+  document.querySelectorAll('[data-open]').forEach(el => el.onclick = () => openTask(el.dataset.open, after));
+}
+
 /* ---------- 設定 ---------- */
 views.settings = () => {
   setTitle('ノルマ・出題設定', '#/');
@@ -498,6 +774,11 @@ views.settings = () => {
     <div class="card">${F.map(f => `<div class="muted" style="margin-top:6px;font-weight:700;color:var(--${f.id})">${esc(f.name)}</div>` + S.filter(s => s.field === f.id).map(s => `
       <div class="wrow"><span>${s.icon} ${esc(s.name)}</span><div class="seg" data-s="${s.id}">${wv.map((v, i) => `<button data-v="${v}" class="${(st.weights[s.id] ?? 1) === v ? 'on' : ''}">${wl[i]}</button>`).join('')}</div></div>`).join('')).join('')}
       <div class="row" style="margin-top:10px;gap:8px"><button class="btn ghost" id="wHum" style="padding:8px;font-size:13px">人文・社会を重点</button><button class="btn ghost" id="wStem" style="padding:8px;font-size:13px;margin:0">STEMを重点</button><button class="btn ghost" id="wReset" style="padding:8px;font-size:13px;margin:0">均等</button></div>
+    </div>
+    <h2>カレンダー</h2>
+    <div class="card">
+      <div class="muted" style="margin-bottom:10px">ランニング・英語・教材・選抜日程などの初期の予定を入れ直します。自分で追加・変更した予定と完了チェックは消えます。</div>
+      <button class="btn ghost" id="planReset">カレンダーを初期状態に戻す</button>
     </div>
     <h2>データ</h2>
     <div class="card">
@@ -527,6 +808,10 @@ views.settings = () => {
   $('#wHum').onclick = () => bulk(s => s.field === 'stem' ? 0.5 : 2);
   $('#wStem').onclick = () => bulk(s => s.field === 'stem' ? 2 : 0.5);
   $('#wReset').onclick = () => bulk(() => 1);
+  $('#planReset').onclick = () => {
+    if (!confirm('カレンダーを初期状態に戻します。自分で追加・変更した予定と完了チェックは消えます。よろしいですか？')) return;
+    D.plan = null; ensurePlan(); toast('カレンダーを初期状態に戻しました');
+  };
   $('#exp').onclick = () => {
     const blob = new Blob([JSON.stringify(D, null, 1)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `astro-study-backup-${today()}.json`; a.click();

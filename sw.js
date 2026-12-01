@@ -1,11 +1,11 @@
 /* オフライン用キャッシュ。問題やアプリを更新したら VERSION を上げる */
-const VERSION = 'astro-v2';
+const VERSION = 'astro-v3';
 const FILES = [
   './', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest',
   'data/subjects.js', 'data/q-humanities.js', 'data/q-social.js', 'data/q-math.js',
   'data/q-physics-chem.js', 'data/q-bio-earth.js', 'data/q-space.js',
   'data/q2-humanities.js', 'data/q2-social.js', 'data/q2-stem-a.js', 'data/q2-stem-b.js',
-  'data/notes-hum.js', 'data/notes-soc.js', 'data/notes-stem.js',
+  'data/notes-hum.js', 'data/notes-soc.js', 'data/notes-stem.js', 'data/plan.js',
   'icons/icon.svg', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 self.addEventListener('install', e => {
