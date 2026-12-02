@@ -1,5 +1,6 @@
-/* オフライン用キャッシュ。問題やアプリを更新したら VERSION を上げる */
-const VERSION = 'astro-v3';
+/* オフライン用キャッシュ。問題やアプリを更新したら VERSION を上げる
+   （index.html の styles.css・app.js・data/plan.js の ?v= も同じ番号に上げると、古いファイルが残らない） */
+const VERSION = 'astro-v4';
 const FILES = [
   './', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest',
   'data/subjects.js', 'data/q-humanities.js', 'data/q-social.js', 'data/q-math.js',

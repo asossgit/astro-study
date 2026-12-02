@@ -29,12 +29,23 @@ function load() {
 function save() { try { localStorage.setItem(KEY, JSON.stringify(D)); } catch (e) { toast('保存できませんでした'); } }
 // 計画カレンダー：tasks は {id, lane, s:開始日, d:日数, t:表示名, n:メモ, g:グループ, done}
 function ensurePlan() {
-  const p = D.plan;
-  if (p && Array.isArray(p.tasks) && !p.unseeded) return;
+  const p = D.plan, V = window.PLAN_VERSION || 1;
+  if (p && Array.isArray(p.tasks) && !p.unseeded) {
+    // data/plan.js に新しい版の予定があれば、完了チェックや自分で足した予定を残したまま取り込む
+    if ((p.v || 1) < V && window.PLAN_UPGRADE) {
+      for (let v = (p.v || 1) + 1; v <= V; v++) {
+        const u = window.PLAN_UPGRADE(v);
+        p.tasks = p.tasks.filter(t => t.done || !u.remove.some(([l, s, ti]) => t.lane === l && t.s === s && t.t === ti));
+        for (const t of u.add) addTask(t, false);
+      }
+      p.v = V; save();
+    }
+    return;
+  }
   // data/plan.js がまだ読めない（アップロード途中など）ときは空のまま待ち、次に読めたときに初期の予定を入れる
   if (!window.PLAN_SEED) { if (!p) D.plan = { v: 1, seq: 0, tasks: [], unseeded: true }; return; }
   const mine = p && p.unseeded ? p.tasks : [];
-  D.plan = { v: 1, seq: 0, tasks: [] };
+  D.plan = { v: V, seq: 0, tasks: [] };
   for (const t of [...window.PLAN_SEED(), ...mine]) addTask(t, false);
   save();
 }
@@ -515,7 +526,7 @@ const JAXA = { id: 'jaxa', name: '選抜日程', color: '#26337f', soft: '#e7e9f
 const LANE = Object.fromEntries([...LANES, JAXA].map(l => [l.id, l]));
 const ROW = 32;                 // 1日の高さ(px)。styles.css の --row と合わせる
 const CAL_END = '2028-10-31';   // 合格発表（2028年秋頃）のあとまで表示
-const GROUPS = { 'run-half': 'ハーフマラソン練習', 'run-keep': '維持ラン', 'eng-talk': '英会話', 'eng-toeic': 'TOEIC対策', 'eng-exam': '英語試験対策', 'eng-iv': '面接英語' };
+const GROUPS = { 'run-half': 'ハーフマラソン練習', 'run-keep': '維持ラン', 'eng-talk': '英会話', 'eng-toeic': 'TOEIC対策', 'eng-exam': '英語試験対策', 'eng-iv': '面接英語', essay: '小論文', aptitude: '適性検査' };
 const tEnd = t => addDays(t.s, (t.d || 1) - 1);
 const laneOrder = id => LANES.findIndex(l => l.id === id);
 const fmtRange = t => (t.d || 1) > 1 ? `${md(t.s)}〜${md(tEnd(t))}` : md(t.s);
@@ -557,6 +568,7 @@ function openTask(id, after) {
       ${isJ ? '' : `<label>レーン</label>${laneSeg(t.lane)}`}
     </div>
     <button class="btn sub" id="tSave">変更を保存</button>
+    ${isBook(t) && t.g ? `<button class="btn ghost" id="gRe">「${esc(groupName(t))}」のセクション数・ペースを変える</button>` : ''}
     ${grp.length > 1 && isBook(t) ? `<button class="btn ghost" id="gShift">「${esc(groupName(t))}」の未完了を1週間うしろへ（${grp.filter(x => !x.done).length}件）</button>` : ''}
     <button class="btn danger" id="tDel">この予定を削除</button>
     ${grp.length > 1 ? `<button class="btn ghost red" id="gDel">「${esc(groupName(t))}」をまとめて削除（${grp.length}件）</button>` : ''}`);
@@ -571,11 +583,53 @@ function openTask(id, after) {
     finish(); toast('保存しました');
   };
   sh.q('#tDel').onclick = () => { if (!confirm(`「${t.t}」を削除しますか？`)) return; D.plan.tasks = D.plan.tasks.filter(x => x !== t); finish(); };
+  sh.q('#gRe') && (sh.q('#gRe').onclick = () => { sh.close(); openReplan(t, after); });
   sh.q('#gShift') && (sh.q('#gShift').onclick = () => { grp.filter(x => !x.done).forEach(x => x.s = addDays(x.s, 7)); finish(); toast('1週間うしろにずらしました'); });
   sh.q('#gDel') && (sh.q('#gDel').onclick = () => {
     if (!confirm(`「${groupName(t)}」の予定 ${grp.length} 件をまとめて削除しますか？`)) return;
     D.plan.tasks = D.plan.tasks.filter(x => x.g !== t.g); finish();
   });
+}
+
+/* 教材のセクション数・ペースを変える（完了したセクションは残し、まだのセクションを入れ直す） */
+function openReplan(t, after) {
+  const name = groupName(t);
+  const grp = D.plan.tasks.filter(x => x.g === t.g);
+  const num = x => +((x.t.match(/ §(\d+)$/) || [])[1] || 0);
+  const undone = grp.filter(x => !x.done).sort((a, b) => a.s.localeCompare(b.s));
+  const first = undone[0], t0 = today();
+  const wk = mondayOf(first ? first.s : t0);
+  let per = grp.filter(x => x.s >= wk && x.s <= addDays(wk, 6)).length;
+  if (![1, 2, 3, 4, 5, 7].includes(per)) per = 2;
+  const doneNums = new Set(grp.filter(x => x.done).map(num));
+  const sh = openSheet(`「${esc(name)}」のセクション数・ペース`, `
+    <div class="card form">
+      <div class="muted" style="margin-bottom:10px">完了したセクションはそのまま残して、まだのセクションを入れ直します（完了 ${doneNums.size}件）。</div>
+      <div class="grid2"><label>全セクション数<input type="number" id="rC" min="1" max="300" value="${Math.max(...grp.map(num))}" inputmode="numeric"></label><label>再開日<input type="date" id="rS" value="${first && first.s >= t0 ? first.s : nextMonday(t0)}"></label></div>
+      <label>週あたり</label><div class="seg" id="rP">${[1, 2, 3, 4, 5, 7].map(p => `<button type="button" data-p="${p}" class="${p === per ? 'on' : ''}">${p}回</button>`).join('')}</div>
+      <div class="bprev" id="rPrev"></div>
+    </div>
+    <button class="btn" id="rGo">入れ直す</button>`);
+  const build = () => {
+    const n = Math.max(1, Math.min(300, parseInt(sh.q('#rC').value, 10) || 1));
+    const nums = []; for (let i = 1; i <= n; i++) if (!doneNums.has(i)) nums.push(i);
+    if (!nums.length || !validDate(sh.q('#rS').value)) return [];
+    return window.PLAN_BOOK({ lane: t.lane, name, nums, start: sh.q('#rS').value, per, g: t.g, note: (first || t).n });
+  };
+  const preview = () => {
+    const ts = build();
+    sh.q('#rPrev').innerHTML = ts.length ? `残り${ts.length}セクション ・ <b>${tEnd(ts[ts.length - 1]).replace(/-/g, '/')}</b> に終了` : '残りのセクションはありません';
+  };
+  sh.qa('#rP button').forEach(b => b.onclick = () => { per = +b.dataset.p; sh.qa('#rP button').forEach(x => x.classList.toggle('on', x === b)); preview(); });
+  ['#rC', '#rS'].forEach(s => sh.q(s).oninput = preview);
+  preview();
+  sh.q('#rGo').onclick = () => {
+    if (!validDate(sh.q('#rS').value)) return toast('再開日を入れてください');
+    const ts = build();
+    D.plan.tasks = D.plan.tasks.filter(x => x.g !== t.g || x.done);
+    ts.forEach(x => addTask(x, false)); save();
+    sh.close(); toast(`「${name}」を入れ直しました`); after && after();
+  };
 }
 
 function openAdd(pre = {}, after) {
@@ -635,25 +689,40 @@ function openAdd(pre = {}, after) {
   render();
 }
 
-/* カレンダーのタスク（レーンごと。重なる予定は横に並べる）と選抜日程の横帯 */
+/* 重なる予定を横に並べる列を決める（x.col 列目 / x.nc 列） */
+function assignCols(xs) {
+  let cl = [], cEnd = -Infinity;
+  const flush = () => {
+    const cols = [];
+    for (const x of cl) { let c = cols.findIndex(e => e <= x.a); if (c < 0) { c = cols.length; cols.push(0); } cols[c] = x.b; x.col = c; }
+    cl.forEach(x => x.nc = cols.length); cl = [];
+  };
+  for (const x of xs) { if (cl.length && x.a >= cEnd) { flush(); cEnd = -Infinity; } cl.push(x); cEnd = Math.max(cEnd, x.b); }
+  flush();
+}
+/* カレンダーのタスク（レーンごと）と選抜日程の横帯。
+   数日にわたる予定の2日目以降に入った1日だけの予定は、横に割らずに上に重ねる（教材の名前が細くならないように） */
 function calTasksHtml(start, t0) {
   let html = '';
   LANES.forEach((l, li) => {
     const xs = D.plan.tasks.filter(t => t.lane === l.id)
       .map(t => { const a = diffDays(start, t.s); return { t, a, b: a + (t.d || 1) }; })
       .sort((x, y) => x.a - y.a || y.b - x.b);
-    let cl = [], cEnd = -Infinity;
-    const flush = () => {
-      const cols = [];
-      for (const x of cl) { let c = cols.findIndex(e => e <= x.a); if (c < 0) { c = cols.length; cols.push(0); } cols[c] = x.b; x.col = c; }
-      cl.forEach(x => x.nc = cols.length); cl = [];
-    };
-    for (const x of xs) { if (cl.length && x.a >= cEnd) { flush(); cEnd = -Infinity; } cl.push(x); cEnd = Math.max(cEnd, x.b); }
-    flush();
-    for (const x of xs) {
-      const t = x.t, w = 100 / LANES.length / x.nc, left = li * 100 / LANES.length + x.col * w;
+    const longs = xs.filter(x => x.b - x.a > 1);
+    const host = x => x.b - x.a === 1 ? longs.find(L => L.a < x.a && x.a < L.b) : null;
+    const base = [], over = [];
+    for (const x of xs) { const h = host(x); if (h) { x.host = h; over.push(x); } else base.push(x); }
+    assignCols(base);
+    assignCols(over);
+    const laneW = 100 / LANES.length;
+    for (const x of [...base, ...over]) {
+      const t = x.t, h = x.host;
+      let w = laneW / (h ? h.nc : x.nc), left = li * laneW + (h ? h.col : x.col) * w;
+      if (h && x.nc > 1) { w /= x.nc; left += x.col * w; }
       const late = !t.done && tEnd(t) < t0;
-      html += `<button class="ct${t.d > 1 ? ' tall' : ''}${t.done ? ' done' : ''}${late ? ' late' : ''}" data-id="${t.id}" style="top:${x.a * ROW + 2}px;height:${(x.b - x.a) * ROW - 4}px;left:calc(${left}% + 2px);width:calc(${w}% - 4px);--c:${l.color};--cs:${l.soft}"><span>${t.done ? '✓' : ''}${esc(t.t)}</span></button>`;
+      const m = t.t.match(/^(.*) (§\d+)$/);   // 「§10」の途中で折り返さないように
+      const label = m ? `${esc(m[1])} <i class="sec">${m[2]}</i>` : esc(t.t);
+      html += `<button class="ct${t.d > 1 ? ' tall' : ''}${h ? ' over' : ''}${t.done ? ' done' : ''}${late ? ' late' : ''}" data-id="${t.id}" style="top:${x.a * ROW + 2}px;height:${(x.b - x.a) * ROW - 4}px;left:calc(${left}% + ${h ? 7 : 2}px);width:calc(${w}% - ${h ? 9 : 4}px);--c:${l.color};--cs:${l.soft}"><span>${t.done ? '✓' : ''}${label}</span></button>`;
     }
   });
   for (const t of D.plan.tasks.filter(t => t.lane === 'jaxa')) {
