@@ -6,16 +6,18 @@ const pad = n => String(n).padStart(2, '0');
 const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const add = (s, n) => { const d = new Date(s + 'T00:00:00'); d.setDate(d.getDate() + n); return ymd(d); };
 
-/* 教材をセクションごとに割り振る。1週間を per 等分した期間に1セクションずつ（週2なら 3日＋4日） */
-function book({ lane, name, count, start, per, g, note = '' }) {
+/* 教材をセクションごとに割り振る。1週間を per 等分した期間に1セクションずつ（週2なら 3日＋4日）
+   nums を渡すと、その番号のセクションだけを並べる（入れ直しのとき、完了済みの番号を飛ばすため） */
+function book({ lane, name, count, nums, start, per, g, note = '' }) {
+  const list = nums || Array.from({ length: count }, (_, i) => i + 1);
   const base = Math.floor(7 / per), extra = 7 % per;
   const lens = Array.from({ length: per }, (_, i) => base + (i >= per - extra ? 1 : 0));
   const out = [];
-  for (let i = 0, w = 0; i < count; w++) {
+  for (let i = 0, w = 0; i < list.length; w++) {
     let off = 0;
     for (const len of lens) {
-      if (i >= count) break;
-      out.push({ lane, s: add(start, w * 7 + off), d: len, t: `${name} §${i + 1}`, n: note, g });
+      if (i >= list.length) break;
+      out.push({ lane, s: add(start, w * 7 + off), d: len, t: `${name} §${list[i]}`, n: note, g });
       off += len; i++;
     }
   }
@@ -23,7 +25,8 @@ function book({ lane, name, count, start, per, g, note = '' }) {
 }
 window.PLAN_BOOK = book;
 
-window.PLAN_SEED = () => {
+/* ---------- v1（2026-12-01）：最初の予定 ---------- */
+const baseSeed = () => {
   const out = [];
   const T = (lane, s, t, n = '', d = 1, g) => out.push(g ? { lane, s, d, t, n, g } : { lane, s, d, t, n });
   // 月曜 from から until まで、offs（0=月 … 6=日）の曜日に繰り返す
@@ -133,5 +136,60 @@ window.PLAN_SEED = () => {
   J('2028-09-18', '最終結果（2028年秋頃）', '公式発表は「2028年秋頃」');
 
   return out;
+};
+
+/* ---------- v2（2026-12-02）：一般教養とSTEMを第0次の筆記（推定2027/11/28）まで通しで計画 ---------- */
+function v2Tasks() {
+  const out = [];
+  const T = (lane, s, t, n = '', d = 1, g) => out.push(g ? { lane, s, d, t, n, g } : { lane, s, d, t, n });
+  const B = o => out.push(...book(o));
+
+  // STEM：自然科学 → 工学に関する基礎（数学 → 物理 → 数学の解き直し）→ 化学・生物 → 宇宙・気象 → 本番形式の演習
+  T('stem', '2026-12-05', '自然科学を購入', '過去問the best 自然科学。12/14から週2で、仮に20セクション入れてある。届いたら、どれかのセクションをタップ →「セクション数・ペースを変える」で実際の数に直す');
+  B({ lane: 'stem', name: '自然科学', count: 20, start: '2026-12-14', per: 2, g: 'book-nat', note: '過去問the best 自然科学（セクション数は仮）。一般教養の理科と、STEMの土台を兼ねる' });
+  T('stem', '2027-01-31', '工学の基礎を購入', '『技術系 新スーパー過去問ゼミ 工学に関する基礎（数学・物理）』（実務教育出版、ISBN 9784788936713）。直近の問題なら『技術系〈最新〉過去問 工学に関する基礎（数学・物理）［令和5〜7年度］』も。届いたら目次を見て、数学・物理のセクション数を直す');
+  B({ lane: 'stem', name: '数学', count: 28, start: '2027-02-22', per: 2, g: 'book-math', note: '工学に関する基礎（数学）：微分・積分・ベクトル・確率など。STEMで比重が大きい分野（セクション数は仮）' });
+  B({ lane: 'stem', name: '物理', count: 18, start: '2027-05-31', per: 2, g: 'book-phys', note: '工学に関する基礎（物理）：力のつりあい・運動方程式・エネルギー・熱・波動など（セクション数は仮）' });
+  B({ lane: 'stem', name: '数学②', count: 8, start: '2027-08-02', per: 2, g: 'book-math2', note: '数学の解き直し：1周目で間違えた問題を中心に' });
+  for (let w = 0; w < 4; w++) {
+    T('stem', add('2027-08-30', w * 7), `化学 §${w + 1}`, '大学入試レベルの総ざらい（理論・無機・有機）＋生化学の確認', 3, 'book-chem');
+    T('stem', add('2027-08-30', w * 7 + 3), `生物 §${w + 1}`, '大学入試レベルの総ざらい＋生化学・生理学の確認（医師の強みが生きる分野）', 4, 'book-bio');
+    T('stem', add('2027-09-27', w * 7), `宇宙 §${w + 1}`, 'アプリの「宇宙開発」ノートと、JAXAの最新ミッション（アルテミス計画・ゲートウェイ・ISSなど）', 3, 'book-space');
+    T('stem', add('2027-09-27', w * 7 + 3), `気象・天文 §${w + 1}`, '地学の気象・天文の基礎（前回はSTEMに気象の問題が出たという記録がある）', 4, 'book-earth');
+    T('stem', add('2027-10-25', w * 7), `STEM演習 §${w + 1}`, '本番形式：2時間を測って解く（アプリの模擬試験「基礎的専門」、工学に関する基礎の過去問など）', 3, 'book-drill');
+    T('stem', add('2027-10-25', w * 7 + 3), `解き直し §${w + 1}`, '演習で間違えた問題の解き直し', 4, 'book-redo');
+  }
+
+  // 一般教養：2周目（週4）→ 3周目（間違えた問題だけ、週5）→ 総復習。小論文と適性検査も並行
+  B({ lane: 'gen', name: '社会②', count: 20, start: '2027-05-31', per: 4, g: 'book-soc2', note: '社会科学の2周目。1周目で間違えた問題を中心に' });
+  B({ lane: 'gen', name: '人文②', count: 30, start: '2027-07-05', per: 4, g: 'book-hum2', note: '人文科学の2周目。1周目で間違えた問題を中心に' });
+  B({ lane: 'gen', name: '社会③', count: 20, start: '2027-08-30', per: 5, g: 'book-soc3', note: '社会科学の3周目：1・2周目で間違えた問題だけ' });
+  B({ lane: 'gen', name: '人文③', count: 30, start: '2027-09-27', per: 5, g: 'book-hum3', note: '人文科学の3周目：1・2周目で間違えた問題だけ' });
+  T('gen', '2027-11-08', '総復習', '苦手分野の最終確認。アプリの模擬試験（一般教養）を時間を測って解く', 20);
+  const ESSAY = '小論文：60分で1本書く練習。テーマ例：有人宇宙探査の意義／国際チームでのリーダーシップ／多様性の尊重／医師の経験を宇宙でどう生かすか。書いたら時間と字数を記録';
+  for (const s of ['2027-07-18', '2027-08-15', '2027-09-05', '2027-09-19', '2027-10-03', '2027-10-17', '2027-10-31', '2027-11-14']) T('gen', s, '小論文', ESSAY, 1, 'essay');
+  const APT = '適性検査：就職試験用のSPI・玉手箱の問題集で、図表の読み取りと長文の速読を時間を測って練習（前回は性格検査ではなく、速読・図表・計算の速さを見るものだったという記録がある）';
+  // 3周目（月・火・水・木〜金・土〜日）と重ならないよう、2日枠の2日目（金・日）に置く
+  for (const s of ['2027-10-08', '2027-10-10', '2027-10-15', '2027-10-22', '2027-10-24']) T('gen', s, '適性検査', APT, 1, 'aptitude');
+  return out;
+}
+
+/* 版ごとの差分。使い始めたあとのデータにも、完了チェックや自分の予定を残したまま取り込む（app.js の ensurePlan） */
+const UPGRADES = {
+  2: () => ({
+    remove: [['stem', '2026-12-12', '自然科学を購入'], ['stem', '2027-06-06', 'STEMの上乗せ'], ['gen', '2027-05-31', '2周目の計画']],
+    add: v2Tasks(),
+  }),
+};
+window.PLAN_VERSION = 2;
+window.PLAN_UPGRADE = v => (UPGRADES[v] ? UPGRADES[v]() : { remove: [], add: [] });
+window.PLAN_SEED = () => {
+  let ts = baseSeed();
+  for (let v = 2; v <= window.PLAN_VERSION; v++) {
+    const u = window.PLAN_UPGRADE(v);
+    ts = ts.filter(t => !u.remove.some(([l, s, ti]) => t.lane === l && t.s === s && t.t === ti));
+    ts.push(...u.add);
+  }
+  return ts;
 };
 })();
